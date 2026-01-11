@@ -1,0 +1,76 @@
+Here is a Request for Comments (RFC) draft based on the provided project overview and implementation plan.
+
+---
+
+**Network Working Group**
+**Request for Comments: 1**
+**Category: Informational**
+**Title: Air-QR: Steganographic QR Code Embedding Protocol**
+**Date: January 2026**
+
+### **Abstract**
+
+This document specifies the Air-QR protocol, a method for bridging the gap between digital data storage and visual aesthetics through steganography. It describes an algorithm designed to seamlessly embed QR codes into standard media formats (static images and video), rendering the data invisible to human observers while maintaining machine readability through a specialized decoding process.
+
+### **1. Introduction**
+
+Traditional QR codes often disrupt the visual integrity of the media they are attached to. The Air-QR protocol addresses this by leveraging image processing techniques to interweave QR code data directly into the pixels of a host image or video frame.
+
+The core objectives of this protocol are:
+
+* **Steganographic Encoding:** To encode standard QR codes without significantly altering the visual integrity of the original media.
+* **Data Retrieval:** To provide a reliable decoding mechanism that extracts hidden QR data and reconstructs the original code for scanning.
+* **Platform Accessibility:** To ensure the utility is deployable via web applications without native software installation.
+
+### **2. Terminology**
+
+* **Host Media:** The original static image or video file used as the container for the hidden data.
+* **QR Matrix:** The  binary representation of the QR code (0s and 1s) prior to rendering as an image.
+* **Interweaving:** The process of deconstructing QR code rows and columns to spread them across the host media.
+* **Stride:** The calculated spacing between embedded QR modules to maximize coverage without clustering.
+
+### **3. Protocol Specification: The Interweaving Algorithm**
+
+This section details the spatial distribution of QR code modules across a larger host image grid.
+
+#### **3.1. Phase 1: Pre-Processing & Matrix Extraction**
+
+Prior to embedding, both the QR code and host media must be normalized.
+
+1. **QR Binary Matrix Generation:** The raw QR code must be generated as a standard binary matrix (Boolean ) rather than an image file to eliminate compression artifacts.
+2. **Host Image Flattening:** The host image is read into a pixel array. If the image is RGB, it is split into channels. The **Blue channel** is recommended for embedding as the human eye is least sensitive to changes in blue luminance.
+
+#### **3.2. Phase 2: Spatial Mapping**
+
+The dense  QR matrix is mapped to the sparse  Host matrix using a calculated stride to prevent visual clustering.
+
+**Stride Calculation:**
+
+
+**Coordinate Mapping Function:**
+For every bit  at position  in the QR Matrix, the target coordinates  in the host image are calculated as follows:
+
+*Constraint:*  and .
+
+#### **3.3. Phase 3: Pixel Embedding**
+
+Data is embedded into the host pixels at the coordinates identified in Phase 2 using Least Significant Bit (LSB) substitution.
+
+* **LSB Substitution:** The last bit of the binary representation of the host pixel (value 0–255) is replaced with the QR module bit (0 or 1).
+* *Example:* Host Pixel `1011010[0]` + QR Bit `1`  New Pixel `1011010[1]`.
+
+
+* **Luminance Adjustment:** For media subject to video compression where LSB is fragile, a "delta modulation" technique should be used. This involves increasing pixel brightness by a factor  for a '1' and decreasing it for a '0'.
+
+#### **3.4. Phase 4: Decoding & Reconstruction**
+
+To retrieve the data, the system reverses the mapping logic:
+
+1. **Sampling:** Iterate through the processed image using the known Stride and Offset values.
+2. **Extraction:** Read the LSB (or luminance delta) of sampled pixels to reconstruct the  binary matrix.
+3. **Error Correction:** Pass the matrix through a Reed-Solomon error correction algorithm to repair bits damaged during compression.
+4. **Rendering:** Output the matrix as a standard black-and-white QR code.
+
+### **4. Security Considerations**
+
+The protocol utilizes an **Offset** integer during the Spatial Mapping phase. This value shifts the starting position of the embedding and acts as a basic security key, preventing unauthorized decoding without the specific offset value.
