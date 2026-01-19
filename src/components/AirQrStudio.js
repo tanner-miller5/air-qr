@@ -1,27 +1,106 @@
-// src/components/AirQrStudio.js
 import React, { useState, useRef, useEffect } from 'react';
-import { generateQrMatrix, encodeAirQr, decodeAirQr, drawMatrixToCanvas } from '../utils/airQrCore';
+import { generateQrMatrix, encodeAirQr, decodeAirQr } from '../utils/airQrCore';
 
 const AirQrStudio = () => {
+    // --- State ---
     const [imageSrc, setImageSrc] = useState(null);
-    const [message, setMessage] = useState('Hello World');
-    const [offsetKey, setOffsetKey] = useState(5);
+    const [videoSrc, setVideoSrc] = useState(null);
+    const [outputSrc, setOutputSrc] = useState(null);
+    const [outputType, setOutputType] = useState(null);
+
     const [status, setStatus] = useState('Idle');
+    const [isScanning, setIsScanning] = useState(false);
+    const [qrFound, setQrFound] = useState(false);
+    const [message, setMessage] = useState('Hello World');
 
-    const canvasRef = useRef(null);
-    const resultCanvasRef = useRef(null);
-    const decodeCanvasRef = useRef(null);
+    // --- Refs ---
+    const canvasRef = useRef(null);       // Input View (Source / Processing Buffer)
+    const resultCanvasRef = useRef(null); // Output View (Hidden, used for export)
+    const decodeCanvasRef = useRef(null); // Decoded View (Result)
+    const videoRef = useRef(null);        // Video feed element
+    const requestRef = useRef(null);      // Animation loop ID
 
-    // Handle File Upload
-    const handleImageUpload = (e) => {
+    // --- Constants ---
+    const TARGET_SIZE = 512;
+    const QR_SIZE = 33; // Version 4
+
+    // --- Cleanup ---
+    useEffect(() => {
+        return () => stopScan();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    // --- Helpers ---
+    const drawMatrix = (matrix, canvas) => {
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const size = matrix.length;
+        const scaleX = canvas.width / size;
+        const scaleY = canvas.height / size;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#000000';
+        for (let r = 0; r < size; r++) {
+            for (let c = 0; c < size; c++) {
+                if (matrix[r][c]) {
+                    ctx.fillRect(c * scaleX, r * scaleY, Math.ceil(scaleX), Math.ceil(scaleY));
+                }
+            }
+        }
+    };
+
+    const validateMatrix = (matrix) => {
+        if (!matrix || matrix.length !== QR_SIZE) return false;
+        const checkFinder = (r, c) => {
+            if (!matrix[r + 3][c + 3]) return false;
+            if (matrix[r + 1][c + 3]) return false; if (matrix[r + 5][c + 3]) return false;
+            if (matrix[r + 3][c + 1]) return false; if (matrix[r + 3][c + 5]) return false;
+            if (!matrix[r][c]) return false;         if (!matrix[r][c + 6]) return false;
+            if (!matrix[r + 6][c]) return false;     if (!matrix[r + 6][c + 6]) return false;
+            return true;
+        };
+        return checkFinder(0, 0) && checkFinder(0, QR_SIZE - 7) && checkFinder(QR_SIZE - 7, 0);
+    };
+
+    // --- 1. File Handling ---
+    const handleFileUpload = (e) => {
         const file = e.target.files[0];
-        if (file) {
+        if (!file) return;
+        stopScan();
+
+        // Reset State
+        setStatus('File loaded. Click Encode or Decode.');
+        setQrFound(false);
+        setOutputSrc(null);
+
+        if (file.type.startsWith('video/')) {
+            const url = URL.createObjectURL(file);
+            setVideoSrc(url);
+            setImageSrc(null);
+            // Load video into element for processing (but don't play yet)
+            if (videoRef.current) {
+                videoRef.current.src = url;
+                videoRef.current.srcObject = null;
+            }
+        } else {
             const reader = new FileReader();
             reader.onload = (event) => {
+                setImageSrc(event.target.result);
+                setVideoSrc(null);
                 const img = new Image();
                 img.onload = () => {
-                    setImageSrc(img);
-                    drawImageToCanvas(img, canvasRef.current);
+                    // Draw to canvas immediately for preview
+                    const canvas = canvasRef.current;
+                    const ctx = canvas.getContext('2d');
+                    canvas.width = TARGET_SIZE;
+                    canvas.height = TARGET_SIZE;
+                    // Center crop
+                    const scale = Math.max(TARGET_SIZE / img.width, TARGET_SIZE / img.height);
+                    const x = (TARGET_SIZE - img.width * scale) / 2;
+                    const y = (TARGET_SIZE - img.height * scale) / 2;
+                    ctx.drawImage(img, x, y, img.width * scale, img.height * scale);
                 };
                 img.src = event.target.result;
             };
@@ -29,111 +108,281 @@ const AirQrStudio = () => {
         }
     };
 
-    const drawImageToCanvas = (img, canvas) => {
-        if(!canvas) return;
+    // --- 2. Manual Action: Encode ---
+    const handleEncode = async () => {
+        if (!imageSrc) return;
+        setStatus('Encoding...');
+
+        const canvas = canvasRef.current;
         const ctx = canvas.getContext('2d');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE);
+
+        const qrMatrix = await generateQrMatrix(message);
+        const encodedData = encodeAirQr(imageData, qrMatrix);
+
+        const resCanvas = resultCanvasRef.current;
+        resCanvas.width = TARGET_SIZE;
+        resCanvas.height = TARGET_SIZE;
+        resCanvas.getContext('2d').putImageData(encodedData, 0, 0);
+
+        setOutputSrc(resCanvas.toDataURL('image/png'));
+        setOutputType('image');
+        setStatus('Encoding Complete.');
     };
 
-    // Phase 3: Pixel Embedding
-    const handleEncode = async () => {
-        if (!imageSrc) return alert("Please upload an image first.");
-        setStatus('Processing...');
+    // --- 3. Manual Action: Decode Upload ---
+    const handleDecodeUpload = () => {
+        if (imageSrc) {
+            // Static Image Decode
+            setStatus('Decoding Image...');
+            const canvas = canvasRef.current;
+            const ctx = canvas.getContext('2d');
+            const imageData = ctx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE);
 
-        try {
-            // 1. Generate Matrix
-            const matrix = await generateQrMatrix(message);
+            const matrix = decodeAirQr(imageData, QR_SIZE);
+            drawMatrix(matrix, decodeCanvasRef.current);
 
-            // 2. Prepare Canvas
-            const ctx = canvasRef.current.getContext('2d');
-            const imageData = ctx.getImageData(0, 0, canvasRef.current.width, canvasRef.current.height);
-
-            // 3. Encode (The "Weave")
-            const encodedData = encodeAirQr(imageData, matrix, parseInt(offsetKey), parseInt(offsetKey));
-
-            // 4. Render Result
-            const resCtx = resultCanvasRef.current.getContext('2d');
-            resultCanvasRef.current.width = canvasRef.current.width;
-            resultCanvasRef.current.height = canvasRef.current.height;
-            resCtx.putImageData(encodedData, 0, 0);
-
-            setStatus('Encoded! (Hidden in Blue Channel)');
-        } catch (err) {
-            setStatus('Error: ' + err.message);
+            if (validateMatrix(matrix)) {
+                setQrFound(true);
+                setStatus('Valid QR Found in Image.');
+            } else {
+                setQrFound(false);
+                setStatus('No valid signal found.');
+            }
+        } else if (videoSrc) {
+            // Uploaded Video Decode
+            if (videoRef.current) {
+                videoRef.current.src = videoSrc;
+                videoRef.current.play();
+                setIsScanning(true);
+                setQrFound(false);
+                setStatus('Scanning Uploaded Video...');
+                requestRef.current = requestAnimationFrame(scanFrame);
+            }
         }
     };
 
-    // Phase 4: Decoding
-    const handleDecode = async () => {
-        if (!resultCanvasRef.current) return;
-
+    // --- 4. Camera Scanning ---
+    const startCamera = async () => {
+        stopScan();
         try {
-            const ctx = resultCanvasRef.current.getContext('2d');
-            const imageData = ctx.getImageData(0,0, resultCanvasRef.current.width, resultCanvasRef.current.height);
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+            });
+            if (videoRef.current) {
+                videoRef.current.srcObject = stream;
+                // Force play to ensure feed starts
+                videoRef.current.onloadedmetadata = () => {
+                    videoRef.current.play();
+                };
 
-            // Note: We need to know the matrix size.
-            // In a real app, we might encode the size in the first few pixels or bruteforce common sizes.
-            // Here we assume a standard Version 2 QR (25x25) or Version 4 (33x33) etc based on input.
-            // For the demo, we re-generate to get size, or assume a fixed size if we knew it.
-            // Let's cheat slightly and re-calc size from message for this demo,
-            // OR just assume the user knows it.
-            const tempMatrix = await generateQrMatrix(message);
-            const size = tempMatrix.length;
-
-            const decodedMatrix = decodeAirQr(imageData, size, parseInt(offsetKey), parseInt(offsetKey));
-
-            // Render the recovered QR code
-            decodeCanvasRef.current.width = 200;
-            decodeCanvasRef.current.height = 200;
-            drawMatrixToCanvas(decodedMatrix, decodeCanvasRef.current);
-            setStatus('Decoded successfully!');
+                setIsScanning(true);
+                setQrFound(false);
+                setVideoSrc(null); // Ensure we are in Camera mode, not File mode
+                setImageSrc(null); // Clear static image
+                setStatus('Camera Active. Align phone in box.');
+                requestRef.current = requestAnimationFrame(scanFrame);
+            }
         } catch (err) {
-            setStatus('Decode Error: ' + err.message);
+            console.error(err);
+            setStatus('Camera Error: ' + err.message);
+        }
+    };
+
+    const stopScan = () => {
+        setIsScanning(false);
+        if (requestRef.current) cancelAnimationFrame(requestRef.current);
+        if (videoRef.current) {
+            videoRef.current.pause();
+            if (videoRef.current.srcObject) {
+                videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+                videoRef.current.srcObject = null;
+            }
+        }
+    };
+
+    // --- 5. Scanning Loop ---
+    const scanFrame = () => {
+        if (!isScanning || !videoRef.current || !canvasRef.current) return;
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+
+        if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+            // Draw video frame to canvas for processing
+            canvas.width = TARGET_SIZE;
+            canvas.height = TARGET_SIZE;
+            const ctx = canvas.getContext('2d');
+
+            // Center Crop
+            const scale = Math.max(TARGET_SIZE / video.videoWidth, TARGET_SIZE / video.videoHeight);
+            const x = (TARGET_SIZE - video.videoWidth * scale) / 2;
+            const y = (TARGET_SIZE - video.videoHeight * scale) / 2;
+            ctx.drawImage(video, x, y, video.videoWidth * scale, video.videoHeight * scale);
+
+            try {
+                const imageData = ctx.getImageData(0, 0, TARGET_SIZE, TARGET_SIZE);
+                const matrix = decodeAirQr(imageData, QR_SIZE);
+
+                if (validateMatrix(matrix)) {
+                    // SUCCESS
+                    drawMatrix(matrix, decodeCanvasRef.current);
+                    setQrFound(true);
+                    setStatus('Signal Locked. Scan Complete.');
+                    stopScan();
+                    return;
+                }
+            } catch (e) {}
+        }
+
+        if (isScanning && !video.ended) {
+            requestRef.current = requestAnimationFrame(scanFrame);
+        } else if (video.ended) {
+            stopScan();
+            setStatus('Video finished.');
         }
     };
 
     return (
-        <div style={{ padding: '20px', color: 'white' }}>
-            <h2>Air-QR Studio</h2>
+        <div style={{ color: 'white', padding: '20px', fontFamily: 'sans-serif' }}>
+            {/* --- Controls --- */}
+            <div style={{ marginBottom: '20px', padding: '15px', border: '1px solid #444', borderRadius: '8px', background: '#222' }}>
+                <div style={{marginBottom: '15px', display:'flex', gap:'10px', alignItems:'center'}}>
+                    <input
+                        type="text"
+                        value={message}
+                        onChange={(e) => setMessage(e.target.value)}
+                        placeholder="Secret Message"
+                        style={{ padding: '8px', flexGrow: 1, borderRadius:'4px', border:'none' }}
+                    />
+                    <input
+                        type="file"
+                        accept="image/*, video/*"
+                        onChange={handleFileUpload}
+                        style={{ color: '#ccc' }}
+                    />
+                </div>
 
-            <div style={{ marginBottom: '20px', border: '1px solid #444', padding: '20px' }}>
-                <h3>1. Configuration</h3>
-                <input type="file" onChange={handleImageUpload} accept="image/*" />
-                <br /><br />
-                <input
-                    type="text"
-                    value={message}
-                    onChange={(e) => setMessage(e.target.value)}
-                    placeholder="Secret Message"
-                />
-                <input
-                    type="number"
-                    value={offsetKey}
-                    onChange={(e) => setOffsetKey(e.target.value)}
-                    placeholder="Offset Key"
-                    style={{marginLeft: '10px', width: '60px'}}
-                />
-                <br /><br />
-                <button onClick={handleEncode}>Encrypt into Image</button>
-                <button onClick={handleDecode} style={{marginLeft: '10px'}}>Decrypt & Verify</button>
-                <p>Status: {status}</p>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    {/* ENCODE BUTTON */}
+                    <button onClick={handleEncode} disabled={!imageSrc || isScanning}
+                            style={{ backgroundColor: '#007bff', color:'white', padding: '10px 15px', border: 'none', borderRadius:'4px', cursor: 'pointer', opacity: (!imageSrc || isScanning) ? 0.5 : 1 }}>
+                        Encode Upload
+                    </button>
+
+                    {/* DECODE BUTTON */}
+                    <button onClick={handleDecodeUpload} disabled={(!imageSrc && !videoSrc) || isScanning}
+                            style={{ backgroundColor: '#6f42c1', color:'white', padding: '10px 15px', border: 'none', borderRadius:'4px', cursor: 'pointer', opacity: ((!imageSrc && !videoSrc) || isScanning) ? 0.5 : 1 }}>
+                        Decode Upload
+                    </button>
+
+                    {/* CAMERA BUTTON */}
+                    <button onClick={startCamera} disabled={isScanning}
+                            style={{ backgroundColor: '#28a745', color:'white', padding: '10px 15px', border: 'none', borderRadius:'4px', cursor: 'pointer', opacity: isScanning ? 0.5 : 1 }}>
+                        Start Camera Scan
+                    </button>
+
+                    {/* STOP BUTTON */}
+                    {isScanning && (
+                        <button onClick={stopScan} style={{ backgroundColor: '#dc3545', color:'white', padding: '10px 15px', border: 'none', borderRadius:'4px', cursor: 'pointer' }}>
+                            Stop Scan
+                        </button>
+                    )}
+
+                    {/* DOWNLOAD BUTTON */}
+                    {outputSrc && outputType === 'image' && !isScanning && (
+                        <a href={outputSrc} download="air-qr-result.png" style={{ textDecoration: 'none', marginLeft: 'auto' }}>
+                            <button style={{ backgroundColor: '#ffc107', color:'black', padding: '10px 15px', border: 'none', borderRadius:'4px', cursor: 'pointer', fontWeight:'bold' }}>
+                                Download Result
+                            </button>
+                        </a>
+                    )}
+                </div>
+                <p style={{marginTop: '15px', fontWeight: 'bold', color: qrFound ? '#28a745' : '#ffc107'}}>
+                    Status: {status}
+                </p>
             </div>
 
-            <div style={{ display: 'flex', gap: '20px', justifyContent: 'center' }}>
+            {/* --- Viewport --- */}
+            <div style={{ display: 'flex', gap: '20px', justifyContent: 'center', flexWrap: 'wrap', alignItems: 'flex-start' }}>
+
+                {/* 1. Source / Camera Viewer */}
                 <div>
-                    <h4>Original</h4>
-                    <canvas ref={canvasRef} style={{ maxWidth: '300px', border: '1px solid grey' }} />
+                    <h4>Source / Scan</h4>
+                    <div style={{ position: 'relative', width: '300px', height: '300px', background: '#000', border: '2px solid #555', borderRadius: '4px', overflow: 'hidden' }}>
+
+                        {/* A. Live Video (Absolute Bottom) */}
+                        <video
+                            ref={videoRef}
+                            playsInline muted autoPlay
+                            style={{
+                                position: 'absolute', top: 0, left: 0,
+                                width: '100%', height: '100%', objectFit: 'cover',
+                                transform: videoSrc ? 'none' : 'scaleX(-1)', // Mirror if webcam
+                                opacity: isScanning ? 1 : 0, // Hide if not scanning
+                                transition: 'opacity 0.2s'
+                            }}
+                        />
+
+                        {/* B. Static/Processing Canvas (Absolute Top) */}
+                        <canvas
+                            ref={canvasRef}
+                            style={{
+                                position: 'absolute', top: 0, left: 0,
+                                width: '100%', height: '100%', objectFit: 'contain',
+                                opacity: isScanning ? 0 : 1, // Hide if scanning to let video show
+                                transition: 'opacity 0.2s',
+                                backgroundColor: isScanning ? 'transparent' : 'black'
+                            }}
+                        />
+
+                        {/* C. Guide Box (Overlay) */}
+                        {isScanning && (
+                            <div style={{
+                                position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
+                                width: '180px', height: '180px',
+                                border: '3px solid #00ff00', boxShadow: '0 0 15px rgba(0,255,0,0.5)',
+                                zIndex: 10, pointerEvents: 'none',
+                                display: 'flex', alignItems: 'flex-end', justifyContent: 'center'
+                            }}>
+                                <span style={{ color: '#00ff00', fontSize: '0.8rem', fontWeight: 'bold', textShadow: '1px 1px 2px black', marginBottom: '5px' }}>
+                                    Align Image Here
+                                </span>
+                            </div>
+                        )}
+                    </div>
                 </div>
-                <div>
-                    <h4>Air-QR Processed (Steganography)</h4>
-                    <canvas ref={resultCanvasRef} style={{ maxWidth: '300px', border: '1px solid cyan' }} />
+
+                {/* 2. Decoded Result */}
+                <div style={{ width: '250px' }}>
+                    <h4>Decoded Signal</h4>
+                    <div style={{
+                        opacity: qrFound ? 1 : 0.3,
+                        transition: 'opacity 0.3s',
+                        filter: qrFound ? 'none' : 'grayscale(100%)'
+                    }}>
+                        <canvas
+                            ref={decodeCanvasRef}
+                            width={33} height={33}
+                            style={{
+                                width: '100%', imageRendering: 'pixelated',
+                                border: qrFound ? '3px solid #28a745' : '2px dashed #555',
+                                borderRadius: '4px', background: '#eee'
+                            }}
+                        />
+                    </div>
+                    {qrFound ? (
+                        <p style={{fontSize:'14px', color:'#28a745', fontWeight:'bold', marginTop:'10px', textAlign:'center'}}>
+                            ✓ Valid Signal Locked
+                        </p>
+                    ) : (
+                        <p style={{fontSize:'14px', color:'#aaa', marginTop:'10px', textAlign:'center'}}>
+                            Waiting for signal...
+                        </p>
+                    )}
                 </div>
-                <div>
-                    <h4>Decoded Data View</h4>
-                    <canvas ref={decodeCanvasRef} style={{ maxWidth: '300px', border: '1px solid lime' }} />
-                </div>
+
+                {/* 3. Encoded Result (Hidden Buffer) */}
+                <canvas ref={resultCanvasRef} style={{ display: 'none' }} />
             </div>
         </div>
     );
